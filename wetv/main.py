@@ -118,7 +118,9 @@ def pick_quality(session, cid, vid, page_url, wanted, allow_preview):
         fallback = next((n for n in order[order.index(wanted):] if n in available), None)
         if fallback:
             info = client.get_video_info(session, cid, vid, page_url, quality=fallback)
-    if info.get("preview") and not allow_preview:
+    # `preview` equals the full duration on free episodes; it is shorter only for trial streams.
+    duration = float(info["vl"]["vi"][0].get("td") or 0)
+    if 0 < info.get("preview", 0) < duration and not allow_preview:
         raise PermissionError(
             "Only a trial preview is available. Export logged-in VIP cookies to cookies/cookies.txt "
             "or pass --allow-preview."

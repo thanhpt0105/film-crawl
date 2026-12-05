@@ -64,39 +64,62 @@ def _flight_text(page):
     return "".join(json.loads(f'"{chunk}"') for chunk in chunks)
 
 
+def _episodes_from_next_data(page):
+    """Pages-router layout: JSON string in __NEXT_DATA__ with coverInfo and videoList."""
+    found = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    if not found:
+        return None
+    raw = json.loads(found.group(1))["props"]["pageProps"].get("data")
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not data or not data.get("videoList"):
+        return None
+    cover_title = (data.get("coverInfo") or {}).get("title")
+    episodes = [
+        {"id": v["vid"], "episode": v.get("episode"), "title": v.get("title") or v["vid"]}
+        for v in data["videoList"]
+    ]
+    return cover_title, episodes
+
+
+def _episodes_from_flight(page):
+    """App-router layout: episode list embedded in Next.js flight chunks."""
+    flight = _flight_text(page)
+    start = flight.find('"episodes":[{')
+    if start < 0:
+        return None
+    episodes, _ = json.JSONDecoder().raw_decode(flight[start + len('"episodes":'):])
+    return None, episodes
+
+
 def get_series_info(session, url):
     """Return the series title and ordered episode list for any play URL of the series."""
     cid, vid = parse_play_url(url)
     response = session.get(url if vid else f"https://wetv.vip/en/play/{cid}", timeout=30)
     response.raise_for_status()
     page = response.text
-    flight = _flight_text(page)
 
-    start = flight.find('"episodes":[{')
-    if start < 0:
+    parsed = _episodes_from_next_data(page) or _episodes_from_flight(page)
+    if not parsed:
         raise ValueError("Episode list not found in page data (page layout may have changed).")
-    episodes, _ = json.JSONDecoder().raw_decode(flight[start + len('"episodes":'):])
+    title, episodes = parsed
 
-    title = None
-    for pattern in (r'"@type":"TVSeries"[^}]*?"name":"([^"]+)"', r'<meta property="og:title" content="([^"]+)"'):
-        found = re.search(pattern, page)
-        if found:
-            title = html.unescape(found.group(1))
-            break
     if not title:
-        title = cid
-    title = re.sub(r"\s*[|\-_]\s*(?:Watch|WeTV).*$", "", title).strip()
-    title = re.sub(r"\s*EP\s*\d+.*$", "", title, flags=re.I).strip() or cid
+        for pattern in (r'"@type":"TVSeries"[^}]*?"name":"([^"]+)"', r'<meta property="og:title" content="([^"]+)"'):
+            found = re.search(pattern, page)
+            if found:
+                title = html.unescape(found.group(1))
+                break
+        title = re.sub(r"\s*[|\-_]\s*(?:Watch|WeTV).*$", "", title or "").strip()
+        title = re.sub(r"\s*EP\s*\d+.*$", "", title, flags=re.I).strip()
 
     return {
         "cid": cid,
-        "title": title,
+        "title": title or cid,
         "episodes": [
             {
                 "vid": ep["id"],
                 "number": int(ep["episode"]) if str(ep.get("episode", "")).isdigit() else None,
-                "title": ep.get("title") or ep["id"],
-                "vip": not ep.get("isFree", True),
+                "title": ep["title"],
             }
             for ep in episodes
         ],

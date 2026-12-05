@@ -14,7 +14,7 @@ On Windows, `N_m3u8DL-RE` and FFmpeg are downloaded into `tools/` automatically 
 
 ## Cookies
 
-VIP episodes need a logged-in account. Export your `wetv.vip` browser cookies in Netscape format to `cookies/cookies.txt` (private, git-ignored). Without cookies the API only returns a 5-minute trial preview or a "pay limit" error; the downloader refuses preview streams unless `--allow-preview` is passed.
+VIP episodes need a logged-in account. Export your `wetv.vip` browser cookies in Netscape format to `cookies/cookies.txt` (private, git-ignored). Without cookies the API only returns a 5-minute trial preview or a "pay limit" error; the downloader refuses trial-length streams (shorter than the episode) unless `--allow-preview` is passed.
 
 ## Download
 
