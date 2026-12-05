@@ -35,6 +35,10 @@ def load_cookies(path):
     try:
         jar.load(path, ignore_discard=True, ignore_expires=True)
         print(f"Loaded {len(jar)} cookies from {path}")
+        # vusession is short-lived; requests will not send it once expired.
+        expired = [c.name for c in jar if c.name == "vusession" and c.is_expired()]
+        if expired:
+            print("Warning: the vusession cookie has expired; re-export fresh cookies from a logged-in browser.")
     except FileNotFoundError:
         print(f"Cookie file not found: {path} (continuing without login)")
     return jar

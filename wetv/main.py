@@ -79,6 +79,8 @@ def with_retries(action, label, retries, retry_delay):
     for attempt in range(retries + 1):
         try:
             return action()
+        except PermissionError:
+            raise
         except Exception as exc:
             if attempt == retries:
                 raise
@@ -118,8 +120,18 @@ def pick_quality(session, cid, vid, page_url, wanted, allow_preview):
         fallback = next((n for n in order[order.index(wanted):] if n in available), None)
         if fallback:
             info = client.get_video_info(session, cid, vid, page_url, quality=fallback)
+    served = next((f["name"] for f in info["fl"]["fi"] if f.get("sl")), None)
+    if served and order.index(served) > order.index(wanted):
+        if len(session.cookies) and not info.get("login"):
+            raise PermissionError(
+                f"Not logged in, so {wanted} is locked (got {served}). The session cookie has probably "
+                "expired; re-export cookies/cookies.txt from a logged-in browser."
+            )
+        print(f"Note: {wanted} is not available for this account/episode; using {served}.")
     # `preview` equals the full duration on free episodes; it is shorter only for trial streams.
-    duration = float(info["vl"]["vi"][0].get("td") or 0)
+    video = info["vl"]["vi"][0]
+    print(f"Stream: {video.get('vw')}x{video.get('vh')}, logged in: {bool(info.get('login'))}")
+    duration = float(video.get("td") or 0)
     if 0 < info.get("preview", 0) < duration and not allow_preview:
         raise PermissionError(
             "Only a trial preview is available. Export logged-in VIP cookies to cookies/cookies.txt "
@@ -162,10 +174,13 @@ def download_video(info, folder, base, output_root, overwrite=False):
     downloader = ensure_tools()
     if not downloader:
         raise FileNotFoundError("N_m3u8DL-RE could not be located or downloaded.")
+    tmp_dir = Path(output_root) / "Temp"
+    # N_m3u8DL-RE reuses cached segments by name, which would mix in an older quality.
+    shutil.rmtree(tmp_dir / save_name, ignore_errors=True)
     command = [
         downloader,
         "--save-dir", str(folder),
-        "--tmp-dir", str(Path(output_root) / "Temp"),
+        "--tmp-dir", str(tmp_dir),
         "--save-name", save_name,
         "--download-retry-count", "5",
         "-M", "mp4",
