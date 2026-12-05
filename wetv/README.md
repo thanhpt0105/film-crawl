@@ -40,6 +40,7 @@ python main.py "<WeTV URL>" --lang all --subtitles-only
 
 - `--quality`: maximum resolution (`1080p` default, falls back to the best available below it).
 - `--lang`: subtitle code such as `en`, `vi`, `zh-cn`, or `all` (default `en`).
+- `--overwrite`: re-download videos that already exist, e.g. to replace a 720p file with 1080p. The old file is replaced only after the new download succeeds.
 - `--season`: season number used in `SxxEyy` names (default 1). `--title` overrides the series title.
 - `--cookies`, `--output`, `--retries`, `--retry-delay`, `--download-delay`: see `--help`.
 

@@ -155,8 +155,10 @@ def video_exists(folder, base):
     return any((folder / f"{base}{ext}").exists() and (folder / f"{base}{ext}").stat().st_size > 0 for ext in (".mp4", ".mkv"))
 
 
-def download_video(info, folder, base, output_root):
+def download_video(info, folder, base, output_root, overwrite=False):
     m3u8_url, _ = client.extract_streams(info)
+    # Download beside the old file and swap it in only on success.
+    save_name = f"{base}.new" if overwrite else base
     downloader = ensure_tools()
     if not downloader:
         raise FileNotFoundError("N_m3u8DL-RE could not be located or downloaded.")
@@ -164,13 +166,15 @@ def download_video(info, folder, base, output_root):
         downloader,
         "--save-dir", str(folder),
         "--tmp-dir", str(Path(output_root) / "Temp"),
-        "--save-name", base,
+        "--save-name", save_name,
         "--download-retry-count", "5",
         "-M", "mp4",
         m3u8_url,
     ]
     print(f"Downloading {base}...")
     subprocess.run(command, check=True)
+    if overwrite:
+        (folder / f"{save_name}.mp4").replace(folder / f"{base}.mp4")
 
 
 def download_episode(session, cid, episode, series_title, args):
@@ -182,15 +186,15 @@ def download_episode(session, cid, episode, series_title, args):
     folder = Path(args.output) / slugify(series_title)
     folder.mkdir(parents=True, exist_ok=True)
 
-    need_video = not args.subtitles_only and not video_exists(folder, base)
+    need_video = not args.subtitles_only and (args.overwrite or not video_exists(folder, base))
     if not args.subtitles_only and not need_video:
-        print(f"Skipping video, file already exists: {base}")
+        print(f"Skipping video, file already exists: {base} (use --overwrite to re-download)")
 
     info = pick_quality(session, cid, vid, page_url, args.quality, args.allow_preview)
     if need_video:
         if args.download_delay > 0:
             time.sleep(args.download_delay)
-        download_video(info, folder, base, args.output)
+        download_video(info, folder, base, args.output, args.overwrite)
     download_subtitles(session, info, folder, base, args.lang, page_url)
 
 
@@ -241,6 +245,7 @@ def parse_args():
     parser.add_argument("--episodes", help="Episode numbers to download from the series, e.g. 1-5,8")
     parser.add_argument("--season", type=int, default=1, help="Season number used in SxxEyy names (default: 1)")
     parser.add_argument("--title", help="Override the series title used for file names")
+    parser.add_argument("--overwrite", action="store_true", help="Re-download videos that already exist (e.g. after upgrading quality)")
     parser.add_argument("--allow-preview", action="store_true", help="Allow trial-only (5 minute) streams when not logged in")
     parser.add_argument("--download-delay", type=float, default=3.0, help="Seconds to wait before each video download (default: 3)")
     parser.add_argument("--retries", type=int, default=3, help="Retries per step after a failure (default: 3)")
