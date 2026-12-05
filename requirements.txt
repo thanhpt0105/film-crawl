@@ -2,3 +2,4 @@
 -r iqiyi/requirements.txt
 -r phimfly/requirements.txt
 -r viu/requirements.txt
+-r wetv/requirements.txt
