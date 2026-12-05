@@ -6,26 +6,32 @@ segments), so this script:
   1. Fetches the public player metadata API to get the title and the
      master playlist URL.
   2. Picks the highest-bandwidth variant from the master playlist.
-  3. Downloads every .ts segment from that variant and concatenates them
-     into a single .ts file (playable directly in VLC/mpv/etc. - MPEG-TS
-     segments can be concatenated as-is without re-encoding).
+  3. Downloads every .ts segment from that variant in parallel threads and
+     concatenates them in order into a single .ts file (MPEG-TS segments
+     can be concatenated as-is without re-encoding).
+  4. If ffmpeg is available, remuxes (stream copy, no re-encoding) the .ts
+     into .mp4 (default) or .mkv and removes the .ts. Without ffmpeg the
+     .ts file is kept.
 
-No third-party dependencies (no ffmpeg required).
+No third-party Python dependencies. ffmpeg is found on PATH, in the iqiyi/wetv
+tools folders, or via the imageio-ffmpeg package.
 
 Usage:
-    # Single video
+    # Single video (extension of output_path picks .mp4 / .mkv / .ts)
     python main.py "<dailymotion url or video id>" [output_path]
 
     # Multiple videos listed in a text file (one URL per line, blank
     # lines and lines starting with # are ignored)
-    python main.py -f urls.txt [-o output_dir]
+    python main.py -f urls.txt [-o output_dir] [--format mkv] [--workers 16]
 """
 import argparse
 import http.client
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -52,6 +58,12 @@ MAX_RETRIES = 8
 DOWNLOAD_WORKERS = 16
 RETRY_BACKOFF_SECONDS = 3
 RATE_LIMIT_BACKOFF_SECONDS = 15
+
+# Output extension -> ffmpeg muxer name for the stream-copy remux.
+CONTAINERS = {".mp4": "mp4", ".mkv": "matroska"}
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# ffmpeg may already be bootstrapped by the iQIYI or WeTV downloaders.
+SHARED_TOOL_DIRS = [os.path.join(_BASE_DIR, "..", d, "tools") for d in ("iqiyi", "wetv")]
 
 
 def parse_video_id(url_or_id: str) -> str:
@@ -210,7 +222,7 @@ def download_segment(url: str) -> bytes:
             time.sleep(wait)
 
 
-def download_segments(segments: list[str], dest_path: str) -> None:
+def download_segments(segments: list[str], dest_path: str, workers: int = DOWNLOAD_WORKERS) -> None:
     tmp_path = dest_path + ".part"
     total = len(segments)
 
@@ -218,11 +230,11 @@ def download_segments(segments: list[str], dest_path: str) -> None:
     # can't know how many whole segments it holds reliably, so restart
     # cleanly rather than risk corrupting the stream.
     # Bounded window of in-flight futures keeps memory low while writing in order.
-    with open(tmp_path, "wb") as f, ThreadPoolExecutor(DOWNLOAD_WORKERS) as pool:
+    with open(tmp_path, "wb") as f, ThreadPoolExecutor(workers) as pool:
         pending: deque = deque()
         next_idx = 0
         for i in range(1, total + 1):
-            while next_idx < total and len(pending) < DOWNLOAD_WORKERS * 2:
+            while next_idx < total and len(pending) < workers * 2:
                 pending.append(pool.submit(download_segment, segments[next_idx]))
                 next_idx += 1
             f.write(pending.popleft().result())
@@ -233,7 +245,63 @@ def download_segments(segments: list[str], dest_path: str) -> None:
     os.replace(tmp_path, dest_path)
 
 
-def download_video(url_or_id: str, dest_path: str | None = None) -> str:
+def find_ffmpeg() -> str | None:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for directory in SHARED_TOOL_DIRS:
+        for name in ("ffmpeg.exe", "ffmpeg"):
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate):
+                return candidate
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def remux(ts_path: str, dest_path: str, ffmpeg: str) -> None:
+    """Stream-copy the .ts into an mp4/mkv container, then drop the .ts."""
+    muxer = CONTAINERS[os.path.splitext(dest_path)[1].lower()]
+    tmp_path = dest_path + ".part"
+    subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-i", ts_path, "-c", "copy", "-f", muxer, tmp_path],
+        check=True,
+    )
+    os.replace(tmp_path, dest_path)
+    os.remove(ts_path)
+
+
+def save_video(segments: list[str], dest_path: str, workers: int) -> str:
+    """Download segments to dest_path, remuxing to mp4/mkv when asked and possible.
+
+    Returns the file actually written (a .ts if ffmpeg is unavailable).
+    """
+    ts_path = os.path.splitext(dest_path)[0] + ".ts"
+    if os.path.splitext(dest_path)[1].lower() not in CONTAINERS:
+        download_segments(segments, dest_path, workers)
+        return dest_path
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        print("ffmpeg not found; saving as .ts instead (install ffmpeg or imageio-ffmpeg for mp4/mkv).")
+        download_segments(segments, ts_path, workers)
+        return ts_path
+
+    download_segments(segments, ts_path, workers)
+    print(f"Remuxing to {os.path.splitext(dest_path)[1]}...")
+    remux(ts_path, dest_path, ffmpeg)
+    return dest_path
+
+
+def download_video(
+    url_or_id: str,
+    dest_path: str | None = None,
+    fmt: str = "mp4",
+    workers: int = DOWNLOAD_WORKERS,
+) -> str:
     """Resolve and download a single Dailymotion video.
 
     Returns the path the video was saved to (or already existed at).
@@ -243,19 +311,24 @@ def download_video(url_or_id: str, dest_path: str | None = None) -> str:
     print(f"Segments: {len(segments)}")
 
     if not dest_path:
-        dest_path = sanitize_filename(title) + ".ts"
+        dest_path = f"{sanitize_filename(title)}.{fmt}"
 
     if os.path.exists(dest_path):
         print(f"Skipping (already exists): {dest_path}")
         return dest_path
 
     print(f"Downloading to: {dest_path}")
-    download_segments(segments, dest_path)
+    dest_path = save_video(segments, dest_path, workers)
     print("Done.")
     return dest_path
 
 
-def download_batch(urls: list[str], output_dir: str | None) -> int:
+def download_batch(
+    urls: list[str],
+    output_dir: str | None,
+    fmt: str = "mp4",
+    workers: int = DOWNLOAD_WORKERS,
+) -> int:
     out_dir = output_dir or "."
     os.makedirs(out_dir, exist_ok=True)
 
@@ -267,13 +340,13 @@ def download_batch(urls: list[str], output_dir: str | None) -> int:
             print(f"Title: {title}")
             print(f"Segments: {len(segments)}")
 
-            dest_path = os.path.join(out_dir, sanitize_filename(title) + ".ts")
+            dest_path = os.path.join(out_dir, f"{sanitize_filename(title)}.{fmt}")
             if os.path.exists(dest_path):
                 print(f"Skipping (already exists): {dest_path}")
                 continue
 
             print(f"Downloading to: {dest_path}")
-            download_segments(segments, dest_path)
+            save_video(segments, dest_path, workers)
             print("Done.")
         except Exception as e:
             print(f"Failed: {e}")
@@ -303,7 +376,20 @@ def main() -> None:
         "--output-dir",
         help="Directory to save downloaded videos into (batch mode)",
     )
+    parser.add_argument(
+        "--format",
+        choices=["mp4", "mkv", "ts"],
+        default="mp4",
+        help="Output container (default: mp4; needs ffmpeg, otherwise .ts is kept)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DOWNLOAD_WORKERS,
+        help=f"Parallel segment download threads (default: {DOWNLOAD_WORKERS})",
+    )
     args = parser.parse_args()
+    args.workers = max(1, args.workers)
 
     if not args.url and not args.file:
         parser.print_usage()
@@ -314,11 +400,11 @@ def main() -> None:
         if not urls:
             print(f"No URLs found in {args.file}")
             sys.exit(1)
-        failures = download_batch(urls, args.output_dir)
+        failures = download_batch(urls, args.output_dir, args.format, args.workers)
         sys.exit(1 if failures else 0)
 
     try:
-        download_video(args.url, args.output)
+        download_video(args.url, args.output, args.format, args.workers)
     except urllib.error.HTTPError as e:
         print(f"\nDownload failed: HTTP {e.code} {e.reason}")
         sys.exit(1)
